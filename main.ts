@@ -62,7 +62,20 @@ function priceOf(virtualQuote: bigint, virtualToken: bigint): number {
   return Number(virtualQuote) / Number(virtualToken);
 }
 
+let batchesSeen = 0;
+
 function recordTicks(batch: Batch): void {
+  // Bound memory over the 6h window: every 2000 batches, forget mints first
+  // seen more than 25000 slots ago that were never entered or held (the
+  // late-window loosening only reaches back 20000 slots, so this is safe).
+  if (++batchesSeen % 2000 === 0) {
+    for (const [mint, born] of firstSeen) {
+      if (batch.slot - born > 25000 && !entered.has(mint) && !held.has(mint)) {
+        firstSeen.delete(mint);
+        ticks.delete(mint);
+      }
+    }
+  }
   for (const event of batch.events) {
     if (!firstSeen.has(event.mint)) firstSeen.set(event.mint, event.slot);
     if (event.event !== 'TradeEvent') continue;
@@ -178,10 +191,15 @@ function entryOrders(state: BotState, batch: Batch, room: number): OrderInput[] 
     if (amount + state.txFeeLamports() > state.freeCashLamports()) continue;
 
     entered.add(mint);
+    // Basis exits on the curve's current price, not the last tick's: the tick
+    // can lag the curve by several trades in a fast batch, which would skew
+    // the stop/trailing maths against a stale entry reference.
+    const curvePrice = priceOf(curve.virtual_quote_reserves, curve.virtual_token_reserves);
+    const basis = curvePrice > 0 ? curvePrice : newest.price;
     held.set(mint, {
-      entryPrice: newest.price,
+      entryPrice: basis,
       entrySlot: batch.slot,
-      peakPrice: newest.price,
+      peakPrice: basis,
       sellSent: false,
     });
     orders.push({ side: 'buy', mint, quote_lamports: amount, max_slippage_bps: 800 });
